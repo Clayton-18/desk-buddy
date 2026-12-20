@@ -51,18 +51,23 @@ mkdir -p "$(dirname "$PAUSE")" && touch "$PAUSE"
 trap 'rm -f "$PAUSE"' EXIT
 
 if [ "$VIA" = wifi ]; then
-  HOST="${HOST:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("host") or "desk-buddy.local")' "$NET")}"
-  KEY="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["key"])' "$NET")"
-  echo "Sending it over Wi-Fi to $HOST..."
+  NAME="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("host") or "desk-buddy.local")' "$NET")"
+  # Look the name up once and use the address: it stays the same across the restart.
+  HOST="${HOST:-$(python3 -c 'import socket,sys; print(socket.gethostbyname(sys.argv[1]))' "$NAME" 2>/dev/null || echo "$NAME")}"
+  echo "Sending it over Wi-Fi to $NAME ($HOST)..."
   # The key goes in through stdin, not the command line, so it never shows up in a process list.
-  printf 'user = "buddy:%s"\n' "$KEY" | curl -sS --fail-with-body -K - --max-time 180 \
-    -F "firmware=@build/desk-buddy.ino.bin" "http://$HOST/update"
-  echo "Waiting for it to restart..."
-  sleep 4
-  for _ in $(seq 1 20); do
-    if V="$(curl -s --max-time 2 "http://$HOST/")" && [ -n "$V" ]; then echo "Back up: $V"; break; fi
+  python3 -c 'import json,sys; print("user = \"buddy:%s\"" % json.load(open(sys.argv[1]))["key"])' "$NET" |
+    curl -sS --fail-with-body -K - --max-time 180 -F "firmware=@build/desk-buddy.ino.bin" "http://$HOST/update"
+  printf "Waiting for it to restart"
+  BACK=""
+  for _ in $(seq 1 30); do
     sleep 2
+    printf "."
+    if BACK="$(HOST="$HOST" VIA=wifi "$PY" tools/buddy.py send status 2>/dev/null)" && [ -n "$BACK" ]; then break; fi
+    BACK=""
   done
+  echo
+  [ -n "$BACK" ] && echo "Back up: $BACK" || echo "It hasn't come back on Wi-Fi after a minute. Plug in the cable to see why." >&2
 else
   echo "Flashing to $PORT over USB..."
   # After a Wi-Fi update the board boots from its second app slot. Blanking the boot-choice

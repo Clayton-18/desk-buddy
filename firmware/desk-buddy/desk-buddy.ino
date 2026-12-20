@@ -18,6 +18,7 @@
 #include <ESPmDNS.h>
 #include <Update.h>
 #include <StreamString.h>
+#include <esp_ota_ops.h>
 #include <math.h>
 #include "pins.h"
 #include "buddy_types.h"
@@ -122,6 +123,7 @@ static volatile uint8_t wifiReason = 0;  // last disconnect reason, written by t
 static uint8_t wifiReasonShown = 0;
 static bool otaAuthed = false;
 static bool wifiWanted = false;    // a network is saved and Wi-Fi is switched on
+static uint32_t restartAt = 0;     // "restart" command: reboot shortly, after the reply has gone out
 static const uint32_t WIFI_ICON_AFTER_MS = 20000;  // offline this long: small amber dot in the corner
 
 static inline bool reached(uint32_t now, uint32_t at) { return (int32_t)(now - at) >= 0; }
@@ -533,7 +535,9 @@ static void printStatus(Print &out) {
              MOOD_NAMES[mood], COLORS[colorIndex].name, CLAUDE_NAMES[claude], claudeSessions,
              (unsigned long)(since(millis(), lastInteraction) / 1000), wifiWord());
   if (wifiUp) out.printf(" ip=%s rssi=%d", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
-  out.printf(" heap=%u\n", (unsigned)ESP.getFreeHeap());
+  const esp_partition_t *app = esp_ota_get_running_partition();
+  out.printf(" heap=%u up=%lus app=%s\n", (unsigned)ESP.getFreeHeap(), (unsigned long)(millis() / 1000),
+             app ? app->label : "?");
 }
 
 // ---------- Wi-Fi ----------
@@ -762,7 +766,7 @@ static void handleCommand(String raw, Print &out, bool fromNet) {
   } else if (cmd == "help") {
     out.println(F("commands: poke | mood <neutral|happy|tired|angry|sad|surprised|sleeping|focused|waiting> "
                   "[seconds] | color <name|next> | claude <idle|working|waiting|done> [sessions] | "
-                  "celebrate | status | version | wifi (USB only: wifi ssid/pass/on/off/forget, key)"));
+                  "celebrate | status | version | restart | wifi (USB only: wifi ssid/pass/on/off/forget, key)"));
   } else if (cmd == "poke") {
     poke();
   } else if (cmd == "celebrate") {
@@ -818,6 +822,9 @@ static void handleCommand(String raw, Print &out, bool fromNet) {
       }
     }
     out.printf("unknown color: %s\n", arg.c_str());
+  } else if (cmd == "restart") {
+    out.println(F("restarting"));
+    restartAt = (millis() + 600) | 1;
   } else if (cmd == "status" || cmd == "version") {
     if (!fromNet) printStatus(out);  // over Wi-Fi the status line is always added to the reply
   } else {
@@ -880,6 +887,7 @@ void loop() {
   pollSerial();
   updateWifi(millis());
   uint32_t now = millis();  // read after the inputs: handling a Wi-Fi request can take a few hundred ms
+  if (restartAt && reached(now, restartAt)) ESP.restart();
   updateClaude(now);
   updateMood(now);
   if (now - lastFrame >= FRAME_MS) {
