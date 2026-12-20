@@ -45,7 +45,8 @@ WAITING_STALE = 90 * 60
 IDLE_FORGET = 12 * 3600  # forget sessions idle this long (closed without SessionEnd)
 REFRESH = 60  # resend an unchanged busy state this often
 BIG_TURN = 20  # turns at least this long (seconds) get the full celebration
-NET_TIMEOUT = 1.2  # seconds, for the name lookup and for the request
+NET_TIMEOUT = 1.5  # seconds: the name lookup, and connecting
+REPLY_TIMEOUT = 4  # seconds for the reply once connected (its Wi-Fi naps to save battery: 0.2-0.7 s is normal)
 NET_BACKOFF = 30  # after a failed Wi-Fi send, don't try again for this long
 
 ASK_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
@@ -142,20 +143,33 @@ def resolve(host):
     return found[0] if found else None
 
 
+class NotThere(Exception):
+    """Couldn't connect at all: wrong address, buddy off or out of range."""
+
+
 def post(ip, key, lines):
     """POST the commands to the buddy; returns its reply (ends with its status line)."""
     import base64
+    import http.client  # plain HTTP on the local network; never goes through a proxy
     import urllib.parse
-    import urllib.request
 
-    body = urllib.parse.urlencode({"c": "\n".join(lines)}).encode()
+    body = urllib.parse.urlencode({"c": "\n".join(lines)})
     auth = base64.b64encode(f"buddy:{key}".encode()).decode()
-    req = urllib.request.Request(f"http://{ip}/cmd", data=body, headers={"Authorization": "Basic " + auth})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # local network: never a proxy
-    with opener.open(req, timeout=NET_TIMEOUT) as r:
+    conn = http.client.HTTPConnection(ip, 80, timeout=NET_TIMEOUT)
+    try:
+        try:
+            conn.connect()
+        except OSError as e:
+            raise NotThere(f"{type(e).__name__}: {e}")
+        conn.sock.settimeout(REPLY_TIMEOUT)
+        conn.request("POST", "/cmd", body, {"Authorization": "Basic " + auth,
+                                            "Content-Type": "application/x-www-form-urlencoded"})
+        r = conn.getresponse()
         reply = r.read(4000).decode(errors="replace")
-    if "desk-buddy v" not in reply:
-        raise OSError("that address is not the buddy")
+    finally:
+        conn.close()
+    if r.status != 200 or "desk-buddy v" not in reply:
+        raise OSError(f"HTTP {r.status}: not the buddy, or the key doesn't match")
     return reply
 
 
@@ -177,12 +191,17 @@ def send_wifi(st, lines):
             st["ip"] = ip
             st.pop("net_fail", None)
             return True
-        except Exception as e:
-            log(f"wifi send to {ip} failed: {type(e).__name__}: {e}")
+        except NotThere as e:
+            log(f"wifi: no buddy at {ip}: {e}")
             if st.get("ip") != ip:
                 break  # a fresh lookup that also failed
             st.pop("ip", None)
             ip = None
+        except Exception as e:
+            # Connected but no good reply (slow, or a bad key). Don't resend now: it may already have
+            # acted on it (a second celebration). Not marked sent, so the next event tries again.
+            log(f"wifi send to {ip} failed: {type(e).__name__}: {e}")
+            return False
     st["net_fail"] = now
     return False
 
@@ -230,7 +249,7 @@ def main():
 
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(LOCK_FILE, "w") as lock:
-        for _ in range(100):  # wait up to ~5 s for other hook runs (a Wi-Fi send can take ~2.5 s)
+        for _ in range(160):  # wait up to ~8 s for other hook runs (a Wi-Fi send can take ~5 s)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break

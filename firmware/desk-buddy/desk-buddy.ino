@@ -125,6 +125,9 @@ static bool wifiWanted = false;    // a network is saved and Wi-Fi is switched o
 static const uint32_t WIFI_ICON_AFTER_MS = 20000;  // offline this long: small amber dot in the corner
 
 static inline bool reached(uint32_t now, uint32_t at) { return (int32_t)(now - at) >= 0; }
+// Time since `then`, never negative: a command handled after `now` was read can stamp a later time,
+// and plain now - then would wrap to ~49 days (asleep at once, Claude state dropped as stale).
+static inline uint32_t since(uint32_t now, uint32_t then) { return (int32_t)(now - then) > 0 ? now - then : 0; }
 
 // ---------- LED ----------
 
@@ -173,7 +176,7 @@ static void setMood(Mood m, uint32_t forMs) {
 static Mood baseMood(uint32_t now) {
   if (claude == CL_WAITING) return ATTENTIVE;  // wakes it up, never dozes while you're needed
   if (claude == CL_WORKING) return FOCUSED;
-  uint32_t idle = now - lastInteraction;
+  uint32_t idle = since(now, lastInteraction);
   if (idle >= SLEEP_AFTER_MS) return SLEEPING;
   if (idle >= TIRED_AFTER_MS) return TIRED;
   return NEUTRAL;
@@ -283,7 +286,7 @@ static void celebrate() {
 static void updateClaude(uint32_t now) {
   if (claude != CL_IDLE) {
     uint32_t stale = (claude == CL_WORKING) ? WORKING_STALE_MS : WAITING_STALE_MS;
-    if (now - claudeSeenAt > stale) {
+    if (since(now, claudeSeenAt) > stale) {
       Serial.println(F("claude: no word from the Mac, letting go"));
       setClaude(CL_IDLE, 0);
     }
@@ -363,7 +366,7 @@ static void updateMotion(uint32_t now) {
     targetY = 14;
   } else if (mood == FOCUSED) {
     // reading: sweep along a line, flick back to the start of the next, glance up to think
-    uint32_t t = (now - workStart) % 9000;
+    uint32_t t = since(now, workStart) % 9000;
     if (t < 7200) {
       targetX = -30 + 60 * (float)(t % 1800) / 1800.0f;
       targetY = -10 + (int)(t / 1800) * 7;
@@ -493,7 +496,7 @@ static void drawFrame(uint32_t now) {
   if (mood == SLEEPING) {
     drawSleeping(now, cx, cy, c);
   } else {
-    float k = min(1.0f, (now - moodChangedAt) / 160.0f);
+    float k = min(1.0f, since(now, moodChangedAt) / 160.0f);
     float breathe = sinf(now / 900.0f) * 2.0f;
     float scale = (mood == SURPRISED) ? 1.15f : (mood == ATTENTIVE) ? 1.1f : 1.0f;
     float o = max(openness(now), 0.07f);
@@ -508,7 +511,7 @@ static void drawFrame(uint32_t now) {
   }
   drawSessionCount(c);
   drawSparkles(now);
-  if (wifiWanted && !wifiUp && now - wifiDownSince > WIFI_ICON_AFTER_MS)
+  if (wifiWanted && !wifiUp && since(now, wifiDownSince) > WIFI_ICON_AFTER_MS)
     gfx->fillCircle(8, 8, 3, rgb565(120, 80, 10));  // dim amber: no Wi-Fi, so no word from Claude
   gfx->flush();
 }
@@ -528,7 +531,7 @@ static const char *wifiWord() { return !wifiWanted ? "off" : wifiUp ? "on" : "jo
 static void printStatus(Print &out) {
   out.printf("desk-buddy v%s mood=%s color=%s claude=%s sessions=%d idle=%lus wifi=%s", FW_VERSION,
              MOOD_NAMES[mood], COLORS[colorIndex].name, CLAUDE_NAMES[claude], claudeSessions,
-             (unsigned long)((millis() - lastInteraction) / 1000), wifiWord());
+             (unsigned long)(since(millis(), lastInteraction) / 1000), wifiWord());
   if (wifiUp) out.printf(" ip=%s rssi=%d", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
   out.printf(" heap=%u\n", (unsigned)ESP.getFreeHeap());
 }
@@ -873,10 +876,10 @@ void setup() {
 
 void loop() {
   static uint32_t lastFrame = 0;
-  uint32_t now = millis();
-  pollButton(now);
+  pollButton(millis());
   pollSerial();
-  updateWifi(now);
+  updateWifi(millis());
+  uint32_t now = millis();  // read after the inputs: handling a Wi-Fi request can take a few hundred ms
   updateClaude(now);
   updateMood(now);
   if (now - lastFrame >= FRAME_MS) {
