@@ -1,8 +1,10 @@
 // Desk Buddy for the Waveshare ESP32-C6-LCD-1.47.
 // Two animated eyes that blink, look around, react to pokes, get tired, then fall asleep.
+// It also shows what Claude Code on the Mac is doing: working (reading along, thinking dots),
+// waiting for you (big eyes, a "?", little hops, amber light) and done (a happy bounce with sparkles).
 //
 // BOOT button: tap = poke, hold = next eye colour.
-// USB serial at 115200: type "help" for commands (lets the Mac drive it for testing).
+// USB serial at 115200: type "help" for commands. tools/claude_hook.py sends the Claude ones.
 
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
@@ -12,7 +14,7 @@
 #include "pins.h"
 #include "buddy_types.h"
 
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 
 static const int SCREEN_W = 320;  // landscape
 static const int SCREEN_H = 172;
@@ -52,10 +54,33 @@ static const uint8_t BL_AWAKE = 128;                   // 50%: Waveshare warns a
 static const uint8_t BL_ASLEEP = 30;
 static const uint32_t FRAME_MS = 33;  // ~30 fps
 
+// Claude status. The Mac sends a state when it changes and repeats it every minute or so while
+// active; if it goes quiet for this long (Mac asleep, cable pulled mid-task) the buddy lets go.
+static const uint32_t WORKING_STALE_MS = 20UL * 60 * 1000;
+static const uint32_t WAITING_STALE_MS = 90UL * 60 * 1000;
+static const uint32_t CELEBRATE_MS = 3800;
+static const uint32_t SPARKLE_MS = 700;
+
 // ---------- state ----------
 
-static const char *MOOD_NAMES[MOOD_COUNT] = {"neutral", "happy",     "tired",   "angry",
-                                             "sad",     "surprised", "sleeping"};
+static const char *MOOD_NAMES[MOOD_COUNT] = {"neutral",   "happy",    "tired",   "angry",  "sad",
+                                             "surprised", "sleeping", "focused", "waiting"};
+static const char *CLAUDE_NAMES[CL_COUNT] = {"idle", "working", "waiting"};
+
+static ClaudeState claude = CL_IDLE;
+static int claudeSessions = 0;    // how many Claude sessions are busy (shown as x2, x3...)
+static uint32_t claudeSeenAt = 0;  // last claude command from the Mac
+static uint32_t workStart = 0;     // drives the reading animation
+static uint32_t nextHopAt = 0;     // waiting: little hops so you notice
+static uint32_t celebrateUntil = 0;
+
+struct Sparkle {
+  int16_t x, y;
+  uint16_t col;
+  uint32_t born;  // 0 = unused
+};
+static Sparkle sparkles[12];
+static uint32_t nextSparkleAt = 0;
 
 static int colorIndex = 0;
 static Mood mood = NEUTRAL;
@@ -75,24 +100,41 @@ static uint32_t pokeTimes[6] = {0};
 static int pokeHead = 0;
 
 static uint32_t ledOffAt = 0;
+static uint32_t ledShown = 0;
 static uint8_t backlightNow = 0;
 
 static inline bool reached(uint32_t now, uint32_t at) { return (int32_t)(now - at) >= 0; }
 
 // ---------- LED ----------
 
-static void flashLed(uint8_t r, uint8_t g, uint8_t b, uint32_t ms = 350) {
-  led.setPixelColor(0, led.Color(r / 6, g / 6, b / 6));  // dim: it sits right next to you
+static void showLed(uint32_t c) {
+  if (c == ledShown) return;
+  ledShown = c;
+  led.setPixelColor(0, c);
   led.show();
-  ledOffAt = millis() + ms;
 }
 
+static void flashLed(uint8_t r, uint8_t g, uint8_t b, uint32_t ms = 350) {
+  showLed(led.Color(r / 6, g / 6, b / 6));  // dim: it sits right next to you
+  ledOffAt = (millis() + ms) | 1;
+}
+
+// Called once a frame. A flash wins; otherwise waiting = amber pulse, working = faint glow.
 static void updateLed(uint32_t now) {
-  if (ledOffAt && reached(now, ledOffAt)) {
+  if (ledOffAt) {
+    if (!reached(now, ledOffAt)) return;
     ledOffAt = 0;
-    led.clear();
-    led.show();
   }
+  uint32_t want = 0;
+  if (claude == CL_WAITING) {
+    float b = 0.15f + 0.85f * (0.5f + 0.5f * sinf(now / 260.0f));
+    want = led.Color((uint8_t)(50 * b), (uint8_t)(30 * b), (uint8_t)(4 * b));
+  } else if (claude == CL_WORKING) {
+    const EyeColor &c = COLORS[colorIndex];
+    float b = 0.4f + 0.6f * (0.5f + 0.5f * sinf(now / 800.0f));
+    want = led.Color((uint8_t)(c.r * b / 22), (uint8_t)(c.g * b / 22), (uint8_t)(c.b * b / 22));
+  }
+  showLed(want);
 }
 
 // ---------- mood ----------
@@ -108,6 +150,8 @@ static void setMood(Mood m, uint32_t forMs) {
 }
 
 static Mood baseMood(uint32_t now) {
+  if (claude == CL_WAITING) return ATTENTIVE;  // wakes it up, never dozes while you're needed
+  if (claude == CL_WORKING) return FOCUSED;
   uint32_t idle = now - lastInteraction;
   if (idle >= SLEEP_AFTER_MS) return SLEEPING;
   if (idle >= TIRED_AFTER_MS) return TIRED;
@@ -177,6 +221,73 @@ static void setColor(int i) {
   Serial.printf("color: %s\n", c.name);
 }
 
+// ---------- Claude status ----------
+
+static inline bool celebrating(uint32_t now) { return celebrateUntil && !reached(now, celebrateUntil); }
+
+static void setClaude(ClaudeState s, int sessions) {
+  uint32_t now = millis();
+  claudeSeenAt = now;
+  lastInteraction = now;  // Claude busy on the Mac counts as company: no dozing off
+  claudeSessions = max(sessions, 0);
+  if (s == claude) return;
+  claude = s;
+  Serial.printf("claude: %s (%d)\n", CLAUDE_NAMES[s], claudeSessions);
+
+  if (s == CL_WORKING) workStart = now;
+  if (s == CL_WAITING) {
+    celebrateUntil = 0;
+    moodUntil = 0;
+    setMood(SURPRISED, 450);  // a little start, then the waiting face
+    bounceV = -7;
+    nextHopAt = now + 2500;
+  } else if (!celebrating(now)) {
+    moodUntil = 0;
+    setMood(baseMood(now), 0);
+  }
+}
+
+static void celebrate() {
+  uint32_t now = millis();
+  lastInteraction = now;
+  celebrateUntil = (now + CELEBRATE_MS) | 1;
+  nextSparkleAt = now;
+  setMood(HAPPY, CELEBRATE_MS);
+  bounceV = -9;
+  flashLed(60, 255, 90, 900);
+  scheduleQuirk(now);
+  Serial.println(F("celebrate!"));
+}
+
+static void updateClaude(uint32_t now) {
+  if (claude != CL_IDLE) {
+    uint32_t stale = (claude == CL_WORKING) ? WORKING_STALE_MS : WAITING_STALE_MS;
+    if (now - claudeSeenAt > stale) {
+      Serial.println(F("claude: no word from the Mac, letting go"));
+      setClaude(CL_IDLE, 0);
+    }
+  }
+  if (claude == CL_WAITING && mood == ATTENTIVE && reached(now, nextHopAt)) {
+    bounceV = -5;
+    nextHopAt = now + 3200;
+  }
+
+  if (celebrateUntil && !celebrating(now)) celebrateUntil = 0;
+  if (celebrating(now) && reached(now, nextSparkleAt)) {
+    const EyeColor &c = COLORS[colorIndex];
+    const uint16_t palette[3] = {rgb565(255, 255, 255), rgb565(255, 210, 80), rgb565(c.r, c.g, c.b)};
+    for (Sparkle &sp : sparkles) {
+      if (sp.born && now - sp.born < SPARKLE_MS) continue;
+      sp.x = random(14, SCREEN_W - 14);
+      sp.y = random(10, SCREEN_H - 10);
+      sp.col = palette[random(3)];
+      sp.born = now | 1;
+      break;
+    }
+    nextSparkleAt = now + 110;
+  }
+}
+
 // ---------- BOOT button ----------
 
 static bool btnDown = false, btnLongFired = false;
@@ -229,6 +340,19 @@ static void updateMotion(uint32_t now) {
     targetY = 10;
   } else if (mood == SAD) {
     targetY = 14;
+  } else if (mood == FOCUSED) {
+    // reading: sweep along a line, flick back to the start of the next, glance up to think
+    uint32_t t = (now - workStart) % 9000;
+    if (t < 7200) {
+      targetX = -30 + 60 * (float)(t % 1800) / 1800.0f;
+      targetY = -10 + (int)(t / 1800) * 7;
+    } else {
+      targetX = 26;
+      targetY = -24;
+    }
+  } else if (mood == ATTENTIVE) {
+    targetX = sinf(now / 1500.0f) * 6;  // looking right at you, swaying a touch
+    targetY = -4;
   } else if (reached(now, nextLookAt)) {
     if (random(100) < 35) {
       targetX = 0;
@@ -267,6 +391,9 @@ static void drawEye(int cx, int cy, int w, int h, int side, uint16_t col, uint16
     case TIRED:  // heavy flat lids
       gfx->fillRect(L, top - 2, R - L, (int)(h * 0.45f * k) + 2, bg);
       break;
+    case FOCUSED:  // lids down a little: concentrating
+      gfx->fillRect(L, top - 2, R - L, (int)(h * 0.24f * k) + 2, bg);
+      break;
     case ANGRY:  // lids slope down toward the middle
       gfx->fillTriangle(outer, top - 2, inner, top - 2, inner, top + (int)(h * 0.5f * k), bg);
       break;
@@ -293,6 +420,46 @@ static void drawSleeping(uint32_t now, int cx, int cy, const EyeColor &c) {
   }
 }
 
+// working: three dots under the eyes, pulsing one after another
+static void drawThinkingDots(uint32_t now, const EyeColor &c) {
+  for (int i = 0; i < 3; i++) {
+    float b = 0.25f + 0.75f * max(0.0f, sinf(now / 260.0f - i * 0.9f));
+    gfx->fillCircle(SCREEN_W / 2 + (i - 1) * 14, SCREEN_H - 11, 3, rgb565(c.r * b, c.g * b, c.b * b));
+  }
+}
+
+// waiting: an amber "?" bobbing between the eyes
+static void drawQuestion(uint32_t now, int cx, int cy) {
+  gfx->setTextSize(3);  // 5x7 font x3 = 15x21
+  gfx->setTextColor(rgb565(255, 185, 50));
+  gfx->setCursor(cx - 7, cy - 12 + (int)(sinf(now / 300.0f) * 3));
+  gfx->print('?');
+}
+
+// more than one Claude session busy: "x2" in the corner
+static void drawSessionCount(const EyeColor &c) {
+  if (claude == CL_IDLE || claudeSessions < 2) return;
+  gfx->setTextSize(2);
+  gfx->setTextColor(rgb565(c.r / 2, c.g / 2, c.b / 2));
+  gfx->setCursor(SCREEN_W - (claudeSessions > 9 ? 44 : 32), 6);
+  gfx->printf("x%d", claudeSessions);
+}
+
+static void drawSparkles(uint32_t now) {
+  for (Sparkle &sp : sparkles) {
+    if (!sp.born) continue;
+    uint32_t age = now - sp.born;
+    if (age >= SPARKLE_MS) {
+      sp.born = 0;
+      continue;
+    }
+    int len = 1 + (int)(sinf(PI * age / SPARKLE_MS) * 9);  // grows, then shrinks away
+    gfx->drawFastHLine(sp.x - len, sp.y, 2 * len + 1, sp.col);
+    gfx->drawFastVLine(sp.x, sp.y - len, 2 * len + 1, sp.col);
+    if (len > 4) gfx->fillCircle(sp.x, sp.y, 1, sp.col);
+  }
+}
+
 static void drawFrame(uint32_t now) {
   const EyeColor &c = COLORS[colorIndex];
   const uint16_t bg = 0x0000;
@@ -307,7 +474,7 @@ static void drawFrame(uint32_t now) {
   } else {
     float k = min(1.0f, (now - moodChangedAt) / 160.0f);
     float breathe = sinf(now / 900.0f) * 2.0f;
-    float scale = (mood == SURPRISED) ? 1.15f : 1.0f;
+    float scale = (mood == SURPRISED) ? 1.15f : (mood == ATTENTIVE) ? 1.1f : 1.0f;
     float o = max(openness(now), 0.07f);
     for (int s = -1; s <= 1; s += 2) {
       float persp = 1.0f + s * lookX / 400.0f;  // eye on the side it looks toward is a touch bigger
@@ -315,7 +482,11 @@ static void drawFrame(uint32_t now) {
       int h = (int)((EYE_H * scale + breathe) * persp * o);
       drawEye(cx + s * EYE_GAP / 2, cy, w, h, s, col, bg, k);
     }
+    if (claude == CL_WORKING) drawThinkingDots(now, c);
+    if (claude == CL_WAITING) drawQuestion(now, cx, cy);
   }
+  drawSessionCount(c);
+  drawSparkles(now);
   gfx->flush();
 }
 
@@ -330,9 +501,9 @@ static void updateBacklight() {
 // ---------- serial commands ----------
 
 static void printStatus() {
-  Serial.printf("desk-buddy v%s mood=%s color=%s idle=%lus heap=%u\n", FW_VERSION, MOOD_NAMES[mood],
-                COLORS[colorIndex].name, (unsigned long)((millis() - lastInteraction) / 1000),
-                (unsigned)ESP.getFreeHeap());
+  Serial.printf("desk-buddy v%s mood=%s color=%s claude=%s sessions=%d idle=%lus heap=%u\n", FW_VERSION,
+                MOOD_NAMES[mood], COLORS[colorIndex].name, CLAUDE_NAMES[claude], claudeSessions,
+                (unsigned long)((millis() - lastInteraction) / 1000), (unsigned)ESP.getFreeHeap());
 }
 
 static void handleCommand(String cmd) {
@@ -342,10 +513,36 @@ static void handleCommand(String cmd) {
   uint32_t now = millis();
 
   if (cmd == "help") {
-    Serial.println(F("commands: poke | mood <neutral|happy|tired|angry|sad|surprised|sleeping> [seconds] | "
-                     "color <name|next> | status | version"));
+    Serial.println(F("commands: poke | mood <neutral|happy|tired|angry|sad|surprised|sleeping|focused|waiting> "
+                     "[seconds] | color <name|next> | claude <idle|working|waiting|done> [sessions] | "
+                     "celebrate | status | version"));
   } else if (cmd == "poke") {
     poke();
+  } else if (cmd == "celebrate") {
+    celebrate();
+  } else if (cmd.startsWith("claude")) {
+    String arg = cmd.substring(6);
+    arg.trim();
+    if (!arg.length()) {
+      printStatus();
+      return;
+    }
+    int sp = arg.indexOf(' ');
+    String name = sp < 0 ? arg : arg.substring(0, sp);
+    int n = sp < 0 ? -1 : arg.substring(sp + 1).toInt();
+    if (name == "done") {  // finished: idle plus a celebration
+      setClaude(CL_IDLE, max(n, 0));
+      celebrate();
+      return;
+    }
+    for (int i = 0; i < CL_COUNT; i++) {
+      if (name == CLAUDE_NAMES[i]) {
+        if (n < 0) n = (i == CL_IDLE) ? 0 : 1;
+        setClaude((ClaudeState)i, n);
+        return;
+      }
+    }
+    Serial.printf("unknown claude state: %s\n", name.c_str());
   } else if (cmd.startsWith("mood ")) {
     String arg = cmd.substring(5);
     arg.trim();
@@ -431,11 +628,12 @@ void loop() {
   uint32_t now = millis();
   pollButton(now);
   pollSerial();
+  updateClaude(now);
   updateMood(now);
-  updateLed(now);
   if (now - lastFrame >= FRAME_MS) {
     lastFrame = now;
     updateMotion(now);
+    updateLed(now);
     drawFrame(now);
   }
   updateBacklight();

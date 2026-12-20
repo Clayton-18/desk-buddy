@@ -33,6 +33,11 @@ rm -rf build && mkdir -p build
 gh run download "$RUN_ID" -R "$REPO" -n firmware -D build
 MERGED="$(ls build/*.merged.bin 2>/dev/null | head -1 || true)"
 
+# Keep the Claude status hook (tools/claude_hook.py) off the port while esptool has it.
+PAUSE="$HOME/.local/state/desk-buddy/paused"
+mkdir -p "$(dirname "$PAUSE")" && touch "$PAUSE"
+trap 'rm -f "$PAUSE"' EXIT
+
 echo "Flashing to $PORT..."
 if [ -n "$MERGED" ]; then
   "$PY" -m esptool --chip esp32c6 -p "$PORT" -b 921600 write-flash 0x0 "$MERGED"
