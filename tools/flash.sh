@@ -5,7 +5,7 @@
 #   tools/flash.sh <run-id>   flash a specific build
 #   VIA=wifi tools/flash.sh   send it over Wi-Fi even with the cable in
 #   PORT=/dev/cu.usbmodemXXXX tools/flash.sh   pick the USB port by hand
-#   FULL=1 tools/flash.sh     USB: write the whole 4 MB image (fresh board; wipes saved settings)
+#   FULL=1 tools/flash.sh     USB: also write the bootloader and partition table (new layout; settings kept)
 # Normally only the app is written, so saved settings (eye colour, Wi-Fi, access key) survive.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -44,7 +44,6 @@ fi
 
 rm -rf build && mkdir -p build
 gh run download "$RUN_ID" -R "$REPO" -n firmware -D build
-MERGED="$(ls build/*.merged.bin 2>/dev/null | head -1 || true)"
 
 # Keep the Claude status hook (tools/claude_hook.py) quiet while the board is being written.
 PAUSE="$HOME/.local/state/desk-buddy/paused"
@@ -66,17 +65,17 @@ if [ "$VIA" = wifi ]; then
   done
 else
   echo "Flashing to $PORT over USB..."
-  if [ "${FULL:-0}" = "1" ] && [ -n "$MERGED" ]; then
-    "$PY" -m esptool --chip esp32c6 -p "$PORT" -b 921600 write-flash 0x0 "$MERGED"
-  elif [ "${FULL:-0}" = "1" ]; then
+  # After a Wi-Fi update the board boots from its second app slot. Blanking the boot-choice
+  # record (otadata) makes it boot the slot written here (app0) again.
+  python3 -c 'import sys; open(sys.argv[1], "wb").write(b"\xff" * 0x2000)' build/otadata-blank.bin
+  if [ "${FULL:-0}" = "1" ]; then
+    # Separate pieces, not the merged image: that one carries an empty settings area (NVS) and would wipe it.
     "$PY" -m esptool --chip esp32c6 -p "$PORT" -b 921600 write-flash \
       0x0 build/desk-buddy.ino.bootloader.bin \
       0x8000 build/desk-buddy.ino.partitions.bin \
+      0xe000 build/otadata-blank.bin \
       0x10000 build/desk-buddy.ino.bin
   else
-    # After a Wi-Fi update the board boots from its second app slot. Blanking the boot-choice
-    # record (otadata) makes it boot the slot written here again.
-    python3 -c 'import sys; open(sys.argv[1], "wb").write(b"\xff" * 0x2000)' build/otadata-blank.bin
     "$PY" -m esptool --chip esp32c6 -p "$PORT" -b 921600 write-flash \
       0xe000 build/otadata-blank.bin \
       0x10000 build/desk-buddy.ino.bin

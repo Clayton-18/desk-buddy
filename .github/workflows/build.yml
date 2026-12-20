@@ -13,7 +13,9 @@ on:
 env:
   ESP32_CORE: "3.3.12"  # not 3.3.13: its USB serial rewrite (#13048) loses RX for good if the host writes during boot (issue #13137)
   GFX_LIB: "1.7.0"      # "GFX Library for Arduino" (Arduino_GFX)
-  FQBN: "esp32:esp32:esp32c6:CDCOnBoot=cdc"
+  # 8 MB flash (this board's ESP32-C6FH8; the Waveshare wiki says 4 MB): two 3.2 MB app slots for Wi-Fi updates,
+  # NVS (saved settings) at 0x9000 as in the 4 MB layout. Changing the layout needs one USB flash: FULL=1 tools/flash.sh.
+  FQBN: "esp32:esp32:esp32c6:CDCOnBoot=cdc,FlashSize=8M,PartitionScheme=default_8MB"
 
 jobs:
   build:
