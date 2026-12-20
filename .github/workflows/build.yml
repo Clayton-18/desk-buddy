@@ -1,0 +1,53 @@
+name: build firmware
+
+# Builds on GitHub because the MacBook Air has no disk room for the ESP32 toolchain (~3-4 GB).
+# tools/flash.sh downloads the result and flashes it over USB.
+
+on:
+  push:
+    paths:
+      - "firmware/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+env:
+  ESP32_CORE: "3.3.13"  # last 3.x; 4.0.0 (Nov 2026) is a major change, not tried yet
+  GFX_LIB: "1.7.0"      # "GFX Library for Arduino" (Arduino_GFX)
+  FQBN: "esp32:esp32:esp32c6:CDCOnBoot=cdc"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Cache ESP32 core and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-${{ env.ESP32_CORE }}-${{ env.GFX_LIB }}-${{ hashFiles('.github/workflows/build.yml') }}
+
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install "esp32:esp32@${ESP32_CORE}"
+          arduino-cli lib install "GFX Library for Arduino@${GFX_LIB}" "Adafruit NeoPixel"
+          arduino-cli core list
+          arduino-cli lib list
+
+      - name: Compile
+        run: |
+          arduino-cli compile --fqbn "$FQBN" --warnings default --output-dir build firmware/desk-buddy
+          ls -la build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: build/*.bin
+          retention-days: 30

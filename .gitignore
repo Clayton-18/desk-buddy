@@ -1,0 +1,34 @@
+# >>> github-backup base rules (added Nov 2026; keys live in the encrypted vault in the mac-restore-air repo)
+# keys and logins
+.env
+.env.*
+*.env
+!.env.example
+!.env.sample
+.vercel/
+rclone.conf
+.clasprc.json
+*.pem
+*.key
+*.p12
+*client_secret*
+*credentials*.json
+token.json
+*.pickle
+cookies*.txt
+# rebuildable or junk
+node_modules/
+venv/
+.venv/
+__pycache__/
+*.pyc
+.next/
+.DS_Store
+logs/
+*.log
+.playwright-mcp/
+# <<< github-backup base rules
+
+# desk-buddy
+.venv/
+build/
