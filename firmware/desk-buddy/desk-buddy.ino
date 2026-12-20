@@ -10,6 +10,7 @@
 #include <Preferences.h>
 #include <math.h>
 #include "pins.h"
+#include "buddy_types.h"
 
 #define FW_VERSION "0.1.0"
 
@@ -34,10 +35,6 @@ static inline uint16_t rgb565(int r, int g, int b) {
 
 // ---------- settings ----------
 
-struct EyeColor {
-  const char *name;
-  uint8_t r, g, b;
-};
 static const EyeColor COLORS[] = {
     {"aqua", 64, 224, 255},  {"white", 235, 240, 245}, {"mint", 90, 255, 150},
     {"pink", 255, 110, 180}, {"amber", 255, 185, 50},  {"violet", 175, 120, 255},
@@ -57,7 +54,6 @@ static const uint32_t FRAME_MS = 33;  // ~30 fps
 
 // ---------- state ----------
 
-enum Mood { NEUTRAL, HAPPY, TIRED, ANGRY, SAD, SURPRISED, SLEEPING, MOOD_COUNT };
 static const char *MOOD_NAMES[MOOD_COUNT] = {"neutral", "happy",     "tired",   "angry",
                                              "sad",     "surprised", "sleeping"};
 
