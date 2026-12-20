@@ -1,4 +1,4 @@
-# >>> github-backup base rules (added Nov 2026; keys live in the encrypted vault in the mac-restore-air repo)
+# >>> github-backup base rules
 # keys and logins
 .env
 .env.*
