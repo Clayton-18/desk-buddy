@@ -32,3 +32,4 @@ logs/
 # desk-buddy
 .venv/
 build/
+factory-backup/
