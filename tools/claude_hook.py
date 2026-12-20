@@ -3,8 +3,9 @@
 
 Claude Code runs this on its hook events (see README, "Claude status buddy") with the event as
 JSON on stdin. It keeps a small per-session state file, works out one overall state across all
-open sessions, and sends it to the board over USB only when it changes (or once a minute while
-busy, so the board knows the Mac is still there):
+open sessions, and sends it to the board only when it changes (or once a minute while busy, so
+the board knows the Mac is still there). It uses the USB cable when the board is plugged in,
+otherwise Wi-Fi (after tools/wifi_setup.py; the access key is in ~/.config/desk-buddy/network.json):
 
     claude working 2      a session is busy (2 = how many are)
     claude waiting 1      a session needs you: a permission prompt or a question
@@ -14,12 +15,14 @@ busy, so the board knows the Mac is still there):
     mood sad 4            a turn ended in an error
 
 It never prints, never blocks Claude (the hooks run async) and always exits 0: if the board is
-unplugged, busy being flashed, or anything else goes wrong, it does nothing.
+off, out of reach, busy being flashed, or anything else goes wrong, it does nothing. After a
+failed Wi-Fi send it waits 30 s before trying again, so an absent buddy costs almost nothing.
 
 Headless runs (claude -p, Agent SDK scripts) are skipped so scheduled jobs don't wake the buddy.
 Set DESK_BUDDY_ALL=1 in their environment to include them.
 
 Debug: tail ~/.local/state/desk-buddy/hook.log
+Force a route for testing: DESK_BUDDY_VIA=usb or DESK_BUDDY_VIA=wifi
 Test without Claude:  echo '{"hook_event_name":"UserPromptSubmit","session_id":"t"}' | tools/claude_hook.py
 """
 
@@ -35,12 +38,15 @@ STATE_FILE = os.path.join(STATE_DIR, "sessions.json")
 LOCK_FILE = os.path.join(STATE_DIR, "lock")
 PAUSE_FILE = os.path.join(STATE_DIR, "paused")  # tools/flash.sh holds this while flashing
 LOG_FILE = os.path.join(STATE_DIR, "hook.log")
+NET_FILE = os.path.expanduser("~/.config/desk-buddy/network.json")  # {"host": ..., "key": ...}
 
 WORKING_STALE = 20 * 60  # a session busy this long with no events is treated as idle
 WAITING_STALE = 90 * 60
 IDLE_FORGET = 12 * 3600  # forget sessions idle this long (closed without SessionEnd)
 REFRESH = 60  # resend an unchanged busy state this often
 BIG_TURN = 20  # turns at least this long (seconds) get the full celebration
+NET_TIMEOUT = 1.2  # seconds, for the name lookup and for the request
+NET_BACKOFF = 30  # after a failed Wi-Fi send, don't try again for this long
 
 ASK_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
 WAITING_NOTIFICATIONS = {"permission_prompt", "elicitation_dialog"}
@@ -98,24 +104,104 @@ def prune(sessions, now):
             del sessions[sid]
 
 
-def send(lines):
-    """Write the lines to the board. True if they went out."""
-    try:
-        if time.time() - os.path.getmtime(PAUSE_FILE) < 600:
-            return False  # being flashed (a stale pause file older than 10 min is ignored)
-    except OSError:
-        pass
-    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
-    if not ports:
-        return False
+def send_usb(port_path, lines):
     import serial  # only when there is something to send: keeps the common path fast
 
     # Default DTR/RTS on open: setting them both low first resets the C6 (see tools/buddy.py).
     # exclusive=True takes a flock, so this backs off while esptool has the port.
-    with serial.Serial(ports[0], 115200, timeout=0.2, write_timeout=0.5, exclusive=True) as port:
+    with serial.Serial(port_path, 115200, timeout=0.2, write_timeout=0.5, exclusive=True) as port:
         port.write(("\n" + "\n".join(lines) + "\n").encode())  # leading \n clears any half line
         port.flush()
-    return True
+
+
+def load_net():
+    try:
+        with open(NET_FILE) as f:
+            cfg = json.load(f)
+        return cfg if cfg.get("key") else None
+    except (OSError, ValueError):
+        return None
+
+
+def resolve(host):
+    """desk-buddy.local -> IP, giving up after NET_TIMEOUT (a missing .local name can hang ~5 s)."""
+    import socket
+    import threading
+
+    found = []
+
+    def look():
+        try:
+            found.append(socket.getaddrinfo(host, 80, socket.AF_INET, socket.SOCK_STREAM)[0][4][0])
+        except OSError:
+            pass
+
+    t = threading.Thread(target=look, daemon=True)
+    t.start()
+    t.join(NET_TIMEOUT)
+    return found[0] if found else None
+
+
+def post(ip, key, lines):
+    """POST the commands to the buddy; returns its reply (ends with its status line)."""
+    import base64
+    import urllib.parse
+    import urllib.request
+
+    body = urllib.parse.urlencode({"c": "\n".join(lines)}).encode()
+    auth = base64.b64encode(f"buddy:{key}".encode()).decode()
+    req = urllib.request.Request(f"http://{ip}/cmd", data=body, headers={"Authorization": "Basic " + auth})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # local network: never a proxy
+    with opener.open(req, timeout=NET_TIMEOUT) as r:
+        reply = r.read(4000).decode(errors="replace")
+    if "desk-buddy v" not in reply:
+        raise OSError("that address is not the buddy")
+    return reply
+
+
+def send_wifi(st, lines):
+    cfg = load_net()
+    if not cfg:
+        return False
+    now = time.time()
+    if now - st.get("net_fail", 0) < NET_BACKOFF:
+        return False
+    ip = st.get("ip")
+    for _ in range(2):  # the remembered address first, then look the name up again
+        if not ip:
+            ip = resolve(cfg.get("host") or "desk-buddy.local")
+            if not ip:
+                break
+        try:
+            post(ip, cfg["key"], lines)
+            st["ip"] = ip
+            st.pop("net_fail", None)
+            return True
+        except Exception as e:
+            log(f"wifi send to {ip} failed: {type(e).__name__}: {e}")
+            if st.get("ip") != ip:
+                break  # a fresh lookup that also failed
+            st.pop("ip", None)
+            ip = None
+    st["net_fail"] = now
+    return False
+
+
+def send(st, lines):
+    """Send the lines to the board. Returns "usb", "wifi", or "" if they didn't go out."""
+    try:
+        if time.time() - os.path.getmtime(PAUSE_FILE) < 600:
+            return ""  # being flashed (a stale pause file older than 10 min is ignored)
+    except OSError:
+        pass
+    via = os.environ.get("DESK_BUDDY_VIA", "")
+    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    if ports and via != "wifi":
+        send_usb(ports[0], lines)
+        return "usb"
+    if via != "usb" and send_wifi(st, lines):
+        return "wifi"
+    return ""
 
 
 def log(line):
@@ -144,7 +230,7 @@ def main():
 
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(LOCK_FILE, "w") as lock:
-        for _ in range(40):  # wait up to ~2 s for other hook runs
+        for _ in range(100):  # wait up to ~5 s for other hook runs (a Wi-Fi send can take ~2.5 s)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
@@ -189,16 +275,17 @@ def main():
             lines.append(line)
         lines += {"celebrate": ["celebrate"], "smile": ["mood happy 1.5"], "sad": ["mood sad 4"]}.get(extra, [])
 
-        ok = False
+        via = ""
         if lines:
             try:
-                ok = send(lines)
+                via = send(st, lines)
             except Exception as e:  # board unplugged mid-write, port busy...
                 log(f"send failed: {type(e).__name__}: {e}")
-            if ok:
+            if via:
                 sent.update(line=line, at=now)
         log(f"{data.get('hook_event_name')} {data.get('tool_name', '')} [{sid[:8]} {ep}] -> "
-            f"{state} {busy} {'+'.join(lines) if lines else '(no change)'}{'' if ok or not lines else ' NOT SENT'}")
+            f"{state} {busy} {'+'.join(lines) if lines else '(no change)'}"
+            f"{'' if not lines else (' via ' + via) if via else ' NOT SENT'}")
 
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w") as f:

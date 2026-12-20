@@ -5,16 +5,25 @@
 //
 // BOOT button: tap = poke, hold = next eye colour.
 // USB serial at 115200: type "help" for commands. tools/claude_hook.py sends the Claude ones.
+// Wi-Fi (so it can run on a battery, away from the Mac): tools/wifi_setup.py stores the network and an
+// access key on the board over USB. Then the same commands arrive over HTTP (POST /cmd, key needed) and new
+// firmware can be sent over the air (POST /update). Nothing secret is in this file: it all lives in NVS.
 
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <Adafruit_NeoPixel.h>
 #include <Preferences.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Update.h>
+#include <StreamString.h>
 #include <math.h>
 #include "pins.h"
 #include "buddy_types.h"
 
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "0.3.0"
+#define HOSTNAME "desk-buddy"  // desk-buddy.local on the network
 
 static const int SCREEN_W = 320;  // landscape
 static const int SCREEN_H = 172;
@@ -27,6 +36,7 @@ static Arduino_GFX *panel = new Arduino_ST7789(bus, PIN_LCD_RST, 1 /* landscape 
 static Arduino_Canvas *gfx = new Arduino_Canvas(SCREEN_W, SCREEN_H, panel);  // draw off-screen, then flush
 static Adafruit_NeoPixel led(1, PIN_RGB, NEO_GRB + NEO_KHZ800);
 static Preferences prefs;
+static WebServer server(80);
 
 static inline uint16_t rgb565(int r, int g, int b) {
   r = constrain(r, 0, 255);
@@ -102,6 +112,17 @@ static int pokeHead = 0;
 static uint32_t ledOffAt = 0;
 static uint32_t ledShown = 0;
 static uint8_t backlightNow = 0;
+
+// Wi-Fi
+static String netKey;              // access key for /cmd and /update; set over USB only
+static bool wifiUp = false;        // connected with an IP
+static bool netStarted = false;    // web server + mDNS running (started on the first connect)
+static uint32_t wifiDownSince = 0;
+static volatile uint8_t wifiReason = 0;  // last disconnect reason, written by the Wi-Fi event task
+static uint8_t wifiReasonShown = 0;
+static bool otaAuthed = false;
+static bool wifiWanted = false;    // a network is saved and Wi-Fi is switched on
+static const uint32_t WIFI_ICON_AFTER_MS = 20000;  // offline this long: small amber dot in the corner
 
 static inline bool reached(uint32_t now, uint32_t at) { return (int32_t)(now - at) >= 0; }
 
@@ -487,6 +508,8 @@ static void drawFrame(uint32_t now) {
   }
   drawSessionCount(c);
   drawSparkles(now);
+  if (wifiWanted && !wifiUp && now - wifiDownSince > WIFI_ICON_AFTER_MS)
+    gfx->fillCircle(8, 8, 3, rgb565(120, 80, 10));  // dim amber: no Wi-Fi, so no word from Claude
   gfx->flush();
 }
 
@@ -500,22 +523,243 @@ static void updateBacklight() {
 
 // ---------- serial commands ----------
 
-static void printStatus() {
-  Serial.printf("desk-buddy v%s mood=%s color=%s claude=%s sessions=%d idle=%lus heap=%u\n", FW_VERSION,
-                MOOD_NAMES[mood], COLORS[colorIndex].name, CLAUDE_NAMES[claude], claudeSessions,
-                (unsigned long)((millis() - lastInteraction) / 1000), (unsigned)ESP.getFreeHeap());
+static const char *wifiWord() { return !wifiWanted ? "off" : wifiUp ? "on" : "joining"; }
+
+static void printStatus(Print &out) {
+  out.printf("desk-buddy v%s mood=%s color=%s claude=%s sessions=%d idle=%lus wifi=%s", FW_VERSION,
+             MOOD_NAMES[mood], COLORS[colorIndex].name, CLAUDE_NAMES[claude], claudeSessions,
+             (unsigned long)((millis() - lastInteraction) / 1000), wifiWord());
+  if (wifiUp) out.printf(" ip=%s rssi=%d", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
+  out.printf(" heap=%u\n", (unsigned)ESP.getFreeHeap());
 }
 
-static void handleCommand(String cmd) {
-  cmd.trim();
+// ---------- Wi-Fi ----------
+
+static void handleCommand(String raw, Print &out, bool fromNet);
+
+static const char *reasonText(uint8_t r) {
+  switch (r) {
+    case WIFI_REASON_NO_AP_FOUND: return "network not found (it needs 2.4 GHz)";
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT: return "wrong password?";
+    case WIFI_REASON_BEACON_TIMEOUT: return "signal lost";
+    case WIFI_REASON_ASSOC_LEAVE: return "left";
+    default: return "";
+  }
+}
+
+static void startWifi() {
+  String ssid = prefs.getString("ssid", "");
+  wifiWanted = ssid.length() && prefs.getBool("wifi", true);
+  wifiUp = false;
+  wifiDownSince = millis();
+  wifiReason = 0;
+  wifiReasonShown = 0;
+  if (WiFi.getMode() != WIFI_OFF) WiFi.disconnect(true);
+  if (!wifiWanted) {
+    WiFi.mode(WIFI_OFF);
+    return;
+  }
+  String pass = prefs.getString("pass", "");
+  WiFi.persistent(false);  // the network lives in our own settings, not a second copy in the Wi-Fi driver's
+  WiFi.setHostname(HOSTNAME);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  Serial.printf("wifi: joining %s\n", ssid.c_str());
+}
+
+static bool netAuth() {
+  if (!netKey.length()) {
+    server.send(403, "text/plain", "no access key on the board yet: run tools/wifi_setup.py over USB\n");
+    return false;
+  }
+  if (!server.authenticate("buddy", netKey.c_str())) {
+    server.requestAuthentication();
+    return false;
+  }
+  return true;
+}
+
+static void drawUpdating(int pct) {
+  gfx->fillScreen(0x0000);
+  gfx->setTextSize(2);
+  gfx->setTextColor(rgb565(200, 200, 200));
+  gfx->setCursor(SCREEN_W / 2 - 54, SCREEN_H / 2 - 26);
+  gfx->print("updating");
+  gfx->drawRoundRect(40, SCREEN_H / 2 + 4, SCREEN_W - 80, 14, 6, rgb565(90, 90, 90));
+  int w = (SCREEN_W - 84) * constrain(pct, 0, 100) / 100;
+  if (w > 0) gfx->fillRoundRect(42, SCREEN_H / 2 + 6, w, 10, 4, rgb565(90, 255, 150));
+  gfx->flush();
+}
+
+static void startServer() {
+  server.on("/", HTTP_GET, [] { server.send(200, "text/plain", "desk-buddy v" FW_VERSION "\n"); });
+
+  // POST c=<commands, one per line>: same commands as USB (no wifi/key changes). Replies with what they
+  // printed plus the status line.
+  server.on("/cmd", HTTP_POST, [] {
+    if (!netAuth()) return;
+    StreamString out;
+    String body = server.arg("c");
+    int start = 0;
+    while (start < (int)body.length()) {
+      int nl = body.indexOf('\n', start);
+      if (nl < 0) nl = body.length();
+      handleCommand(body.substring(start, nl), out, true);
+      start = nl + 1;
+    }
+    printStatus(out);
+    server.send(200, "text/plain", (const String &)out);
+  });
+
+  // Over-the-air update: multipart upload of desk-buddy.ino.bin (tools/flash.sh does this when no cable).
+  server.on(
+      "/update", HTTP_POST,
+      [] {
+        bool authed = otaAuthed;
+        otaAuthed = false;  // every upload proves the key again
+        if (!authed) {
+          if (netAuth()) server.send(400, "text/plain", "no firmware received\n");
+          return;
+        }
+        bool ok = !Update.hasError();
+        server.sendHeader("Connection", "close");
+        server.send(ok ? 200 : 500, "text/plain", ok ? "OK, restarting\n" : "update failed\n");
+        if (ok) {
+          Serial.println(F("update: done, restarting"));
+          delay(400);
+          ESP.restart();
+        }
+      },
+      [] {
+        HTTPUpload &up = server.upload();
+        if (up.status == UPLOAD_FILE_START) {
+          otaAuthed = netKey.length() && server.authenticate("buddy", netKey.c_str());
+          if (!otaAuthed) return;
+          Serial.printf("update: receiving %s\n", up.filename.c_str());
+          drawUpdating(0);
+          if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) Update.printError(Serial);
+        } else if (!otaAuthed) {
+          return;
+        } else if (up.status == UPLOAD_FILE_WRITE) {
+          if (Update.write(up.buf, up.currentSize) != up.currentSize) Update.printError(Serial);
+          static size_t lastDrawn = 0;
+          if (up.totalSize - lastDrawn > 64 * 1024 || up.totalSize < lastDrawn) {
+            lastDrawn = up.totalSize;
+            drawUpdating(min(95, (int)(up.totalSize * 100 / 1300000)));  // size unknown here: a rough bar
+          }
+        } else if (up.status == UPLOAD_FILE_END) {
+          if (Update.end(true)) {
+            Serial.printf("update: %u bytes ok\n", (unsigned)up.totalSize);
+            drawUpdating(100);
+          } else {
+            Update.printError(Serial);
+          }
+        } else if (up.status == UPLOAD_FILE_ABORTED) {
+          Update.abort();
+          Serial.println(F("update: aborted"));
+        }
+      });
+
+  server.onNotFound([] { server.send(404, "text/plain", "not found\n"); });
+  server.begin();
+  if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
+  netStarted = true;
+}
+
+static void updateWifi(uint32_t now) {
+  bool up = wifiWanted && WiFi.status() == WL_CONNECTED;
+  if (up != wifiUp) {
+    wifiUp = up;
+    if (up) {
+      wifiReasonShown = 0;
+      Serial.printf("wifi: connected to %s ip=%s rssi=%d (http://%s.local)\n", WiFi.SSID().c_str(),
+                    WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(), HOSTNAME);
+      if (!netStarted) startServer();
+    } else {
+      wifiDownSince = now;
+      Serial.println(F("wifi: disconnected"));
+    }
+  }
+  uint8_t r = wifiReason;
+  if (!up && wifiWanted && r && r != wifiReasonShown) {
+    wifiReasonShown = r;
+    Serial.printf("wifi: can't connect, reason %u %s\n", r, reasonText(r));
+  }
+  if (netStarted) server.handleClient();
+}
+
+// Wi-Fi settings, USB only. Names and passwords keep their case; nothing echoes the password or key.
+//   wifi                  show the connection
+//   wifi ssid <name>      save the network name
+//   wifi pass <password>  save the password and connect
+//   wifi on | off | forget
+//   key <secret>          access key the Mac must send with Wi-Fi commands and updates
+static void wifiCommand(String rest, Print &out) {
+  rest.trim();
+  int sp = rest.indexOf(' ');
+  String word = sp < 0 ? rest : rest.substring(0, sp);
+  String val = sp < 0 ? String() : rest.substring(sp + 1);
+  word.toLowerCase();
+  if (word == "") {
+    String ssid = prefs.getString("ssid", "");
+    out.printf("wifi: %s, network %s, key %s\n", wifiWord(), ssid.length() ? ssid.c_str() : "(none)",
+               netKey.length() ? "set" : "not set");
+    if (wifiUp) out.printf("wifi: ip=%s rssi=%d http://%s.local\n", WiFi.localIP().toString().c_str(),
+                           (int)WiFi.RSSI(), HOSTNAME);
+  } else if (word == "ssid" && val.length()) {
+    prefs.putString("ssid", val);
+    out.printf("wifi: network name saved (%s)\n", val.c_str());
+  } else if (word == "pass") {
+    prefs.putString("pass", val);
+    prefs.putBool("wifi", true);
+    out.println(F("wifi: password saved"));
+    startWifi();
+  } else if (word == "on" || word == "off") {
+    prefs.putBool("wifi", word == "on");
+    startWifi();
+    out.printf("wifi: %s\n", wifiWord());
+  } else if (word == "forget") {
+    prefs.remove("ssid");
+    prefs.remove("pass");
+    startWifi();
+    out.println(F("wifi: network forgotten"));
+  } else {
+    out.println(F("wifi: try wifi | wifi ssid <name> | wifi pass <password> | wifi on | wifi off | wifi forget"));
+  }
+}
+
+static void handleCommand(String raw, Print &out, bool fromNet) {
+  raw.trim();
+  String cmd = raw;
   cmd.toLowerCase();
   if (!cmd.length()) return;
   uint32_t now = millis();
 
-  if (cmd == "help") {
-    Serial.println(F("commands: poke | mood <neutral|happy|tired|angry|sad|surprised|sleeping|focused|waiting> "
-                     "[seconds] | color <name|next> | claude <idle|working|waiting|done> [sessions] | "
-                     "celebrate | status | version"));
+  if (cmd == "wifi" || cmd.startsWith("wifi ") || cmd == "key" || cmd.startsWith("key ")) {
+    if (fromNet) {
+      out.println(F("wifi and key settings only over USB"));
+    } else if (cmd.startsWith("key")) {
+      String val = raw.substring(3);
+      val.trim();
+      if (val.length()) {
+        if (val.length() < 12) {
+          out.println(F("key: too short (12+ characters)"));
+          return;
+        }
+        netKey = val;
+        prefs.putString("key", val);
+      }
+      out.printf("key: %s\n", netKey.length() ? "set" : "not set");
+    } else {
+      wifiCommand(raw.substring(4), out);
+    }
+  } else if (cmd == "help") {
+    out.println(F("commands: poke | mood <neutral|happy|tired|angry|sad|surprised|sleeping|focused|waiting> "
+                  "[seconds] | color <name|next> | claude <idle|working|waiting|done> [sessions] | "
+                  "celebrate | status | version | wifi (USB only: wifi ssid/pass/on/off/forget, key)"));
   } else if (cmd == "poke") {
     poke();
   } else if (cmd == "celebrate") {
@@ -524,7 +768,7 @@ static void handleCommand(String cmd) {
     String arg = cmd.substring(6);
     arg.trim();
     if (!arg.length()) {
-      printStatus();
+      printStatus(out);
       return;
     }
     int sp = arg.indexOf(' ');
@@ -542,7 +786,7 @@ static void handleCommand(String cmd) {
         return;
       }
     }
-    Serial.printf("unknown claude state: %s\n", name.c_str());
+    out.printf("unknown claude state: %s\n", name.c_str());
   } else if (cmd.startsWith("mood ")) {
     String arg = cmd.substring(5);
     arg.trim();
@@ -556,7 +800,7 @@ static void handleCommand(String cmd) {
         return;
       }
     }
-    Serial.printf("unknown mood: %s\n", name.c_str());
+    out.printf("unknown mood: %s\n", name.c_str());
   } else if (cmd.startsWith("color")) {
     String arg = cmd.substring(5);
     arg.trim();
@@ -570,11 +814,11 @@ static void handleCommand(String cmd) {
         return;
       }
     }
-    Serial.printf("unknown color: %s\n", arg.c_str());
+    out.printf("unknown color: %s\n", arg.c_str());
   } else if (cmd == "status" || cmd == "version") {
-    printStatus();
+    if (!fromNet) printStatus(out);  // over Wi-Fi the status line is always added to the reply
   } else {
-    Serial.printf("unknown: %s (type help)\n", cmd.c_str());
+    out.printf("unknown: %s (type help)\n", cmd.c_str());
   }
 }
 
@@ -585,9 +829,9 @@ static void pollSerial() {
     char ch = (char)Serial.read();
     if (ch == '\r') continue;
     if (ch == '\n') {
-      handleCommand(lineBuf);
+      handleCommand(lineBuf, Serial, false);
       lineBuf = "";
-    } else if (lineBuf.length() < 80) {
+    } else if (lineBuf.length() < 120) {
       lineBuf += ch;
     }
   }
@@ -611,6 +855,10 @@ void setup() {
 
   prefs.begin("deskbuddy", false);
   colorIndex = prefs.getUChar("color", 0) % COLOR_COUNT;
+  netKey = prefs.getString("key", "");
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) { wifiReason = info.wifi_sta_disconnected.reason; },
+               ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  startWifi();
 
   uint32_t now = millis();
   lastInteraction = now;
@@ -628,6 +876,7 @@ void loop() {
   uint32_t now = millis();
   pollButton(now);
   pollSerial();
+  updateWifi(now);
   updateClaude(now);
   updateMood(now);
   if (now - lastFrame >= FRAME_MS) {
