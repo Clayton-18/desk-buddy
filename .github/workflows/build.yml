@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 env:
-  ESP32_CORE: "3.3.13"  # last 3.x; 4.0.0 (Nov 2026) is a major change, not tried yet
+  ESP32_CORE: "3.3.12"  # not 3.3.13: its USB serial rewrite (#13048) loses RX for good if the host writes during boot (issue #13137)
   GFX_LIB: "1.7.0"      # "GFX Library for Arduino" (Arduino_GFX)
   FQBN: "esp32:esp32:esp32c6:CDCOnBoot=cdc"
 

@@ -7,7 +7,7 @@ A desk companion on the **Waveshare ESP32-C6-LCD-1.47** (1.47" 172x320 colour sc
 
 ## How building works
 
-The MacBook Air has no disk room for the ESP32 toolchain (~3-4 GB), so GitHub Actions compiles it (`.github/workflows/build.yml`, ESP32 core 3.3.13, GFX Library for Arduino 1.7.0, board "ESP32C6 Dev Module" with USB CDC on boot). Only esptool lives on the Mac, in `.venv` (~47 MB).
+The MacBook Air has no disk room for the ESP32 toolchain (~3-4 GB), so GitHub Actions compiles it (`.github/workflows/build.yml`, ESP32 core 3.3.12 (3.3.13 has a USB serial receive bug, arduino-esp32 #13137), GFX Library for Arduino 1.7.0, board "ESP32C6 Dev Module" with USB CDC on boot). Only esptool lives on the Mac, in `.venv` (~47 MB).
 
 1. Edit `firmware/desk-buddy/desk-buddy.ino`, commit, `git push`.
 2. `tools/flash.sh` waits for that commit's build, downloads the `.bin`, and flashes it to the board over USB.

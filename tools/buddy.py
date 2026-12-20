@@ -41,11 +41,11 @@ def main():
     if cmd == "port":
         print(port)
         return
-    # Opening the port must not reset the board, so DTR/RTS stay low.
+    # The ESP32-C6's built-in USB resets the chip when RTS is high and DTR is low. macOS raises both on
+    # open; pyserial then applies DTR before RTS, so asking for both low passes through that reset state.
+    # Leaving both high (the default) never does, and closing drops both together.
     ser = serial.Serial()
     ser.port, ser.baudrate, ser.timeout = port, 115200, 0.1
-    ser.dtr = False
-    ser.rts = False
     ser.open()
     try:
         if cmd == "listen":
