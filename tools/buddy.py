@@ -53,7 +53,7 @@ def main():
         else:
             if len(sys.argv) < 3:
                 sys.exit("send needs a command, e.g. send poke")
-            ser.write((sys.argv[2] + "\n").encode())
+            ser.write(("\n" + sys.argv[2] + "\n").encode())  # leading \n clears any half-typed junk
             read_for(ser, float(sys.argv[3]) if len(sys.argv) > 3 else 3)
     finally:
         ser.close()

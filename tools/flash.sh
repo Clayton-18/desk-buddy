@@ -3,6 +3,8 @@
 #   tools/flash.sh            wait for this commit's build, download, flash
 #   tools/flash.sh <run-id>   flash a specific build
 #   PORT=/dev/cu.usbmodemXXXX tools/flash.sh   pick the port by hand
+#   FULL=1 tools/flash.sh     write the whole 4 MB image (fresh board; wipes saved settings)
+# Normally only the app is written (0x10000), so saved settings (eye colour, later Wi-Fi) survive.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -39,12 +41,16 @@ mkdir -p "$(dirname "$PAUSE")" && touch "$PAUSE"
 trap 'rm -f "$PAUSE"' EXIT
 
 echo "Flashing to $PORT..."
-if [ -n "$MERGED" ]; then
+if [ "${FULL:-0}" = "1" ] && [ -n "$MERGED" ]; then
   "$PY" -m esptool --chip esp32c6 -p "$PORT" -b 921600 write-flash 0x0 "$MERGED"
-else
+elif [ "${FULL:-0}" = "1" ]; then
   "$PY" -m esptool --chip esp32c6 -p "$PORT" -b 921600 write-flash \
     0x0 build/desk-buddy.ino.bootloader.bin \
     0x8000 build/desk-buddy.ino.partitions.bin \
     0x10000 build/desk-buddy.ino.bin
+else
+  "$PY" -m esptool --chip esp32c6 -p "$PORT" -b 921600 write-flash 0x10000 build/desk-buddy.ino.bin
 fi
+# The board rebooted and forgot the Claude state: make the next hook event resend it.
+python3 -c 'import json,os,sys; p=os.path.expanduser("~/.local/state/desk-buddy/sessions.json"); s=json.load(open(p)); s["sent"]={}; json.dump(s,open(p,"w"))' 2>/dev/null || true
 echo "Done. Build $RUN_ID is on the board."
