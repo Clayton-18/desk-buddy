@@ -44,7 +44,7 @@ Set up once, with the USB cable in (and the battery unplugged):
 
 **Updates over Wi-Fi:** `tools/flash.sh` sends new firmware to `POST /update` when no cable is plugged in (`VIA=wifi tools/flash.sh` forces it). The board writes it to its other app slot, restarts into it, and `flash.sh` waits until it answers again. A USB flash afterwards blanks the boot-choice record (otadata) so the board boots the slot USB wrote.
 
-**Battery:** the board has no charger. The 380 mAh LiPo goes red to the **5V** header pin and black to **GND**, charged off the board in its own charger. Never connect the battery and the USB cable at the same time: the board sends USB power straight to the 5V pin, which would force-charge the battery. With Wi-Fi on, expect roughly 2-4 hours per charge.
+**Battery:** the board has no charger. The 380 mAh LiPo powers it through the **USB-C port**: a USB-C plug with screw terminals (red to +, black to −) and a JST-PH lead it clicks into. The battery is charged off the board in its own charger. Because the battery uses the board's only USB port, a cable and the battery can never be connected together. That matters, because the board passes USB power straight through and would force-charge the battery. With Wi-Fi on, expect roughly 2-4 hours per charge. The header pins aren't used: they'd need soldering, and pushed in loose they press on the back of the screen. The case is built around this setup, see [`case/`](case/).
 
 ## How building works
 
@@ -61,6 +61,7 @@ Fresh Mac: `python3 -m venv .venv && .venv/bin/pip install esptool`.
 - Plug in with a USB **data** cable. It shows up as `/dev/cu.usbmodem*` (the chip has USB built in, no driver needed). Not showing up: hold BOOT, tap RESET, let go of BOOT, then flash.
 - Backlight stays at 50% or lower: Waveshare warns about a heat spot above that.
 - Add-ons it could take (not wired yet): TTP223 touch pad (pet it), MPU6050 motion sensor (dizzy when shaken), INMP441 mic + MAX98357A amp + small speaker (talk to it). All 3.3 V, on the header pins.
-- The board has **no battery connector or charger**. The 380 mAh 702030 LiPo (JST PH2.0) is charged off the board (a PH2.0 LiPo charger at 0.2 A) and wired to the 5V/GND header pins (see Wi-Fi, Battery). Check the plug's red/black polarity before connecting anything; JST PH plugs are not wired the same by every seller.
+- The board has **no battery connector or charger**. The 380 mAh 702030 LiPo (JST PH2.0) is charged off the board (a PH2.0 LiPo charger at 0.2 A) and feeds the USB-C port through a screw-terminal plug (see Wi-Fi, Battery). Check the plug's red/black polarity before connecting anything: JST PH plugs aren't wired the same by every seller.
+- **Case:** [`case/`](case/) has a 3D-printable retro-TV case (OpenSCAD source, ready-to-print STLs, assembly steps).
 - The chip is an ESP32-C6FH8 with **8 MB** flash (the Waveshare wiki says 4 MB).
 - Pins: `firmware/desk-buddy/pins.h`. Reference design: printpal "Slab eyes" (printpal.io/projects/slab-eyes) uses the same board; its 3D-printed case fits.
